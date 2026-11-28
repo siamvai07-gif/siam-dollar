@@ -6,7 +6,14 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
   'Content-Type': 'application/json',
 };
-const MAX_BODY_BYTES = 2048;
+const MAX_BODY_BYTES = 8192;
+const ADMIN_RPC_ALLOWLIST = new Set([
+  'review_deposit',
+  'update_platform_settings',
+  'update_payment_method',
+  'admin_set_user_status',
+  'admin_review_card_application',
+]);
 
 class BodyTooLargeError extends Error {}
 
@@ -63,12 +70,13 @@ async function hmacHex(secret: string, value: string) {
   return Array.from(signature, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 Deno.serve(async (request) => {
   if (request.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   if (request.method !== 'POST') return json(405, { error: 'Method not allowed' });
-
-  const authorization = request.headers.get('Authorization');
-  if (!authorization?.startsWith('Bearer ')) return json(401, { error: 'Sign in before requesting administrator access.' });
 
   let body: unknown;
   try {
@@ -77,56 +85,34 @@ Deno.serve(async (request) => {
     if (error instanceof BodyTooLargeError) return json(413, { error: 'Request is too large.' });
     return json(400, { error: 'Invalid request body.' });
   }
+  if (!isRecord(body)) return json(400, { error: 'Invalid request body.' });
 
-  const candidate = body && typeof body === 'object' && 'adminKey' in body
-    ? (body as { adminKey?: unknown }).adminKey
-    : undefined;
-  const suppliedKey = typeof candidate === 'string' ? candidate : '';
+  const suppliedKey = typeof body.adminKey === 'string' && body.adminKey.length <= 256 ? body.adminKey : '';
+  const action = typeof body.action === 'string' ? body.action : '';
   const expectedKey = Deno.env.get('ADMIN_ACCESS_KEY');
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!expectedKey || !supabaseUrl || !anonKey || !serviceRoleKey) {
+  if (!expectedKey || !supabaseUrl || !serviceRoleKey) {
     console.error('verify-admin is missing required server secrets');
-    return json(503, { error: 'Administrator verification is temporarily unavailable.' });
+    return json(503, { error: 'Administrator access is temporarily unavailable.' });
   }
 
-  const authClient = createClient(supabaseUrl, anonKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-    global: { headers: { Authorization: authorization } },
-  });
-  const { data: { user }, error: authError } = await authClient.auth.getUser();
-  if (authError || !user) return json(401, { error: 'Your session has expired. Please sign in again.' });
-
-  const adminClient = createClient(supabaseUrl, serviceRoleKey, {
+  const serviceClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { autoRefreshToken: false, persistSession: false },
   });
-  const { data: profile, error: profileError } = await adminClient
-    .from('profiles')
-    .select('status')
-    .eq('id', user.id)
-    .maybeSingle();
-  if (profileError || profile?.status !== 'active') {
-    return json(403, { error: 'This account cannot access the admin console.' });
-  }
-
-  const keyValid = suppliedKey.length >= 1
-    && suppliedKey.length <= 256
-    && await constantTimeEqual(suppliedKey, expectedKey);
+  const keyValid = suppliedKey.length > 0 && await constantTimeEqual(suppliedKey, expectedKey);
   const clientIp = request.headers.get('cf-connecting-ip')?.trim()
     || request.headers.get('x-real-ip')?.trim()
     || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
     || 'unknown';
-  // The service-role key is a high-entropy server secret; only its HMAC is stored.
   const ipHash = await hmacHex(serviceRoleKey, clientIp.slice(0, 128));
-  const { data: throttle, error: throttleError } = await adminClient.rpc('record_admin_access_attempt', {
-    p_user_id: user.id,
+  const { data: throttle, error: throttleError } = await serviceClient.rpc('record_admin_key_access_attempt', {
     p_ip_hash: ipHash,
     p_key_valid: keyValid,
   });
   if (throttleError) {
-    console.error('admin access throttle unavailable', throttleError.message);
-    return json(503, { error: 'Administrator verification is temporarily unavailable.' });
+    console.error('admin key throttle unavailable', throttleError.message);
+    return json(503, { error: 'Administrator access is temporarily unavailable.' });
   }
   if (!throttle?.allowed) {
     if (throttle?.locked) {
@@ -135,33 +121,71 @@ Deno.serve(async (request) => {
         'Retry-After': String(retryAfterSeconds),
       });
     }
-    const { error: auditError } = await adminClient.from('audit_logs').insert({
-      actor_id: user.id,
+    const { error: auditError } = await serviceClient.from('audit_logs').insert({
+      actor_id: null,
       action: 'admin.access_denied',
       entity_type: 'admin_session',
-      entity_id: user.id,
       metadata: { method: 'master_key' },
     });
     if (auditError) console.error('verify-admin denial audit write failed', auditError.message);
     return json(401, { error: 'Invalid administrator key.' });
   }
 
-  const { error: grantError } = await adminClient
-    .from('admin_members')
-    .upsert({ user_id: user.id, granted_by: user.id }, { onConflict: 'user_id' });
-  if (grantError) {
-    console.error('verify-admin could not grant administrator membership', grantError.message);
-    return json(500, { error: 'Administrator access could not be saved. Please try again.' });
+  if (action === 'check') {
+    const { error: auditError } = await serviceClient.from('audit_logs').insert({
+      actor_id: null,
+      action: 'admin.access_verified',
+      entity_type: 'admin_session',
+      metadata: { method: 'master_key' },
+    });
+    if (auditError) console.error('verify-admin access audit write failed', auditError.message);
+    return json(200, { ok: true });
   }
 
-  const { error: auditError } = await adminClient.from('audit_logs').insert({
-    actor_id: user.id,
-    action: 'admin.access_verified',
-    entity_type: 'admin_session',
-    entity_id: user.id,
-    metadata: { method: 'master_key' },
-  });
-  if (auditError) console.error('verify-admin audit write failed', auditError.message);
+  if (action === 'data') {
+    const searchValue = typeof body.search === 'string' ? body.search.trim().slice(0, 120) : '';
+    const [overviewResult, usersResult, depositsResult, ledgerResult, methodsResult, applicationsResult, auditResult, settingsResult] = await Promise.all([
+      serviceClient.rpc('admin_overview'),
+      serviceClient.rpc('admin_list_users', { p_search: searchValue || null, p_limit: 100, p_offset: 0 }),
+      serviceClient.rpc('admin_list_deposits', { p_status: null, p_limit: 100 }),
+      serviceClient.rpc('admin_list_ledger', { p_limit: 100 }),
+      serviceClient.from('payment_methods').select('id,code,display_name,receiver_name,receiver_account,instructions,enabled').order('display_name'),
+      serviceClient.from('card_applications').select('id,user_id,status,admin_note,created_at,profiles(full_name)').order('created_at', { ascending: false }).limit(100),
+      serviceClient.from('audit_logs').select('id,actor_id,action,entity_type,entity_id,metadata,created_at').order('created_at', { ascending: false }).limit(60),
+      serviceClient.from('platform_settings').select('id,bdt_per_usd,conversion_fee_bps,min_deposit_bdt,max_deposit_bdt,referral_reward_cents').eq('id', 1).maybeSingle(),
+    ]);
+    const queryError = [overviewResult.error, usersResult.error, depositsResult.error, ledgerResult.error,
+      methodsResult.error, applicationsResult.error, auditResult.error, settingsResult.error].find(Boolean);
+    if (queryError) {
+      console.error('verify-admin could not load admin data', queryError.message);
+      return json(500, { error: 'Admin data could not be loaded. Please try again.' });
+    }
+    return json(200, {
+      ok: true,
+      data: {
+        overview: overviewResult.data ?? null,
+        users: usersResult.data || [],
+        deposits: depositsResult.data || [],
+        ledger: ledgerResult.data || [],
+        methods: methodsResult.data || [],
+        applications: applicationsResult.data || [],
+        audit: auditResult.data || [],
+        settings: settingsResult.data ?? null,
+      },
+    });
+  }
 
-  return json(200, { ok: true, admin: true });
+  if (action === 'rpc') {
+    const name = typeof body.name === 'string' ? body.name : '';
+    if (!ADMIN_RPC_ALLOWLIST.has(name)) return json(400, { error: 'Unsupported administrator action.' });
+    const args = isRecord(body.args) ? body.args : {};
+    const { data, error } = await serviceClient.rpc(name, args as never);
+    if (error) {
+      console.error('verify-admin action failed', name, error.message);
+      return json(400, { error: error.message || 'The administrator action could not be completed.' });
+    }
+    return json(200, { ok: true, data });
+  }
+
+  return json(400, { error: 'Unsupported administrator request.' });
 });

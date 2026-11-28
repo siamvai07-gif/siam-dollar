@@ -22,7 +22,9 @@ Vercel only needs the public project URL and publishable client key:
 - `VITE_SUPABASE_URL`
 - `VITE_SUPABASE_PUBLISHABLE_KEY`
 
-Sign up with email and password, confirm the email, then use **Admin** to verify the master key. Administrator membership is stored server-side in a table that is inaccessible to browser roles; the Edge Function performs the comparison and grants membership.
+Sign in to the existing account with email and password. Existing administrators are recognized from the protected membership table and do not need to re-enter the activation key. The key is requested only when an authenticated account needs first-time admin activation; the Edge Function validates it server-side and grants membership. Do not store it in browser storage or client environment variables.
+
+The admin-only interface is selected on the exact host `admin.siam-dollar.vercel.app`; the customer wallet remains on `siam-dollar.vercel.app`. Attach the admin hostname to the existing `siam-dollar` Vercel project before announcing or using it. This host change does not require a second project or a database migration. Domain assignment and DNS/TLS readiness must be confirmed in Vercel; the application code alone cannot claim or activate the hostname.
 
 ## Financial and integration boundaries
 

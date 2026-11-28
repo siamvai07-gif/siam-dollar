@@ -514,3 +514,32 @@ thead { background: rgba(255,255,255,.02); }th { padding: 10px 12px; color: #758
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* The admin hostname intentionally exposes only the restricted operations shell. */
+.admin-auth-identity { display: grid; gap: 7px; padding: 11px 12px; border: 1px solid rgba(197,255,98,.14); border-radius: 9px; background: rgba(197,255,98,.035); }
+.admin-auth-identity strong { overflow-wrap: anywhere; color: #e0f2d3; font-size: 11px; font-weight: 600; }
+.admin-auth-signout { margin-top: 12px; }
+.admin-host-shell { padding-bottom: 0; }
+.admin-host-account { cursor: default; }
+.admin-host-shell .topbar-actions { gap: 14px; }
+.admin-topbar-signout { min-height: 32px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 0 10px; color: #9aa69c; border: 1px solid var(--stroke); border-radius: 8px; background: rgba(255,255,255,.02); font-size: 9px; cursor: pointer; transition: .18s ease; }
+.admin-topbar-signout:hover { color: var(--red); border-color: rgba(255,133,135,.2); background: rgba(255,133,135,.05); }
+.admin-denied-screen { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 24px; background: radial-gradient(ellipse at 50% 44%, rgba(197,255,98,.045), transparent 38%), var(--bg); }
+.admin-denied-screen .access-card { width: min(100%, 430px); margin: 0; }
+
+@media (max-width: 720px) {
+  .admin-host-shell { min-height: 100svh; padding-bottom: 0; }
+  .admin-host-shell .app-main { min-height: 100svh; }
+  .admin-host-shell .topbar { padding-right: 13px; padding-left: 13px; }
+  .admin-host-shell .topbar-actions { gap: 9px; }
+  .admin-topbar-signout { min-height: 30px; padding: 0 8px; font-size: 8px; }
+  .admin-host-shell .page-content { min-height: calc(100svh - 105px); }
+  .admin-host-shell .app-footer { margin-bottom: 0; }
+}
+
+@media (max-width: 380px) {
+  .admin-host-shell .topbar { padding-right: 10px; padding-left: 10px; }
+  .admin-host-shell .mobile-brand { gap: 6px; font-size: 8px; letter-spacing: .08em; }
+  .admin-host-shell .topbar-actions { gap: 7px; }
+  .admin-host-shell .secure-status { display: none; }
+}

@@ -7,6 +7,7 @@ const corsHeaders = {
   'Content-Type': 'application/json',
 };
 const MAX_BODY_BYTES = 8192;
+const ADMIN_SESSION_TTL_SECONDS = 15 * 60;
 const ADMIN_RPC_ALLOWLIST = new Set([
   'review_deposit',
   'update_platform_settings',
@@ -70,6 +71,79 @@ async function hmacHex(secret: string, value: string) {
   return Array.from(signature, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function base64UrlEncode(bytes: Uint8Array) {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/g, '');
+}
+
+function base64UrlDecode(value: string) {
+  const base64 = value.replaceAll('-', '+').replaceAll('_', '/');
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+type AdminSessionClaims = {
+  version: 1;
+  scope: 'admin';
+  issuedAt: number;
+  expiresAt: number;
+  nonce: string;
+};
+
+async function issueAdminToken(secret: string) {
+  const now = Math.floor(Date.now() / 1000);
+  const nonce = base64UrlEncode(crypto.getRandomValues(new Uint8Array(18)));
+  const claims: AdminSessionClaims = {
+    version: 1,
+    scope: 'admin',
+    issuedAt: now,
+    expiresAt: now + ADMIN_SESSION_TTL_SECONDS,
+    nonce,
+  };
+  const encodedClaims = base64UrlEncode(new TextEncoder().encode(JSON.stringify(claims)));
+  const signature = await hmacHex(secret, encodedClaims);
+  return { token: `${encodedClaims}.${signature}`, expiresAt: claims.expiresAt };
+}
+
+async function isValidAdminToken(token: string, secret: string) {
+  if (token.length > 2048) return false;
+  const [encodedClaims, suppliedSignature, ...extra] = token.split('.');
+  if (!encodedClaims || !suppliedSignature || extra.length || !/^[0-9a-f]{64}$/.test(suppliedSignature)) return false;
+
+  const expectedSignature = await hmacHex(secret, encodedClaims);
+  if (!await constantTimeEqual(suppliedSignature, expectedSignature)) return false;
+
+  try {
+    const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(encodedClaims))) as Partial<AdminSessionClaims>;
+    const now = Math.floor(Date.now() / 1000);
+    return claims.version === 1
+      && claims.scope === 'admin'
+      && Number.isInteger(claims.issuedAt)
+      && Number.isInteger(claims.expiresAt)
+      && typeof claims.issuedAt === 'number'
+      && typeof claims.expiresAt === 'number'
+      && claims.issuedAt <= now + 60
+      && claims.expiresAt > now
+      && claims.expiresAt - claims.issuedAt === ADMIN_SESSION_TTL_SECONDS
+      && typeof claims.nonce === 'string'
+      && /^[A-Za-z0-9_-]{24}$/.test(claims.nonce);
+  } catch {
+    return false;
+  }
+}
+
+function trustedClientIp(request: Request) {
+  // Supabase's Cloudflare edge overwrites this header. Ignore X-Forwarded-For and
+  // X-Real-IP because callers can supply spoofed values for those headers.
+  const address = request.headers.get('cf-connecting-ip')?.trim();
+  if (!address || address.length > 64 || !/^[0-9a-fA-F:.]+$/.test(address)) return null;
+  return address;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -87,8 +161,9 @@ Deno.serve(async (request) => {
   }
   if (!isRecord(body)) return json(400, { error: 'Invalid request body.' });
 
-  const suppliedKey = typeof body.adminKey === 'string' && body.adminKey.length <= 256 ? body.adminKey : '';
   const action = typeof body.action === 'string' ? body.action : '';
+  if (!['check', 'data', 'rpc'].includes(action)) return json(400, { error: 'Unsupported administrator request.' });
+
   const expectedKey = Deno.env.get('ADMIN_ACCESS_KEY');
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
@@ -100,38 +175,43 @@ Deno.serve(async (request) => {
   const serviceClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { autoRefreshToken: false, persistSession: false },
   });
-  const keyValid = suppliedKey.length > 0 && await constantTimeEqual(suppliedKey, expectedKey);
-  const clientIp = request.headers.get('cf-connecting-ip')?.trim()
-    || request.headers.get('x-real-ip')?.trim()
-    || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-    || 'unknown';
-  const ipHash = await hmacHex(serviceRoleKey, clientIp.slice(0, 128));
-  const { data: throttle, error: throttleError } = await serviceClient.rpc('record_admin_key_access_attempt', {
-    p_ip_hash: ipHash,
-    p_key_valid: keyValid,
-  });
-  if (throttleError) {
-    console.error('admin key throttle unavailable', throttleError.message);
-    return json(503, { error: 'Administrator access is temporarily unavailable.' });
-  }
-  if (!throttle?.allowed) {
-    if (throttle?.locked) {
-      const retryAfterSeconds = Math.max(1, Number(throttle.retry_after_seconds) || 900);
-      return json(429, { error: 'Too many invalid attempts. Try again later.', retryAfterSeconds }, {
-        'Retry-After': String(retryAfterSeconds),
-      });
-    }
-    const { error: auditError } = await serviceClient.from('audit_logs').insert({
-      actor_id: null,
-      action: 'admin.access_denied',
-      entity_type: 'admin_session',
-      metadata: { method: 'master_key' },
-    });
-    if (auditError) console.error('verify-admin denial audit write failed', auditError.message);
-    return json(401, { error: 'Invalid administrator key.' });
-  }
 
   if (action === 'check') {
+    const clientIp = trustedClientIp(request);
+    if (!clientIp) {
+      console.error('trusted client IP header is missing or invalid for admin key verification');
+      return json(503, { error: 'Administrator sign-in is temporarily unavailable. Please try again later.' });
+    }
+
+    const suppliedKey = typeof body.adminKey === 'string' && body.adminKey.length <= 256 ? body.adminKey : '';
+    const keyValid = suppliedKey.length > 0 && await constantTimeEqual(suppliedKey, expectedKey);
+    const ipHash = await hmacHex(serviceRoleKey, clientIp.slice(0, 128));
+    const { data: throttle, error: throttleError } = await serviceClient.rpc('record_admin_key_access_attempt', {
+      p_ip_hash: ipHash,
+      p_key_valid: keyValid,
+    });
+    if (throttleError) {
+      console.error('admin key throttle unavailable', throttleError.message);
+      return json(503, { error: 'Administrator access is temporarily unavailable.' });
+    }
+    if (!throttle?.allowed) {
+      if (throttle?.locked) {
+        const retryAfterSeconds = Math.max(1, Number(throttle.retry_after_seconds) || 900);
+        return json(429, { error: 'Too many invalid attempts. Try again later.', retryAfterSeconds }, {
+          'Retry-After': String(retryAfterSeconds),
+        });
+      }
+      const { error: auditError } = await serviceClient.from('audit_logs').insert({
+        actor_id: null,
+        action: 'admin.access_denied',
+        entity_type: 'admin_session',
+        metadata: { method: 'master_key' },
+      });
+      if (auditError) console.error('verify-admin denial audit write failed', auditError.message);
+      return json(401, { error: 'Invalid administrator key.' });
+    }
+    if (!keyValid) return json(401, { error: 'Invalid administrator key.' });
+
     const { error: auditError } = await serviceClient.from('audit_logs').insert({
       actor_id: null,
       action: 'admin.access_verified',
@@ -139,33 +219,46 @@ Deno.serve(async (request) => {
       metadata: { method: 'master_key' },
     });
     if (auditError) console.error('verify-admin access audit write failed', auditError.message);
-    return json(200, { ok: true });
+    const adminSession = await issueAdminToken(serviceRoleKey);
+    return json(200, { ok: true, ...adminSession });
+  }
+
+  if (body.adminKey !== undefined) return json(400, { error: 'The administrator key is accepted only for sign-in.' });
+  const suppliedToken = typeof body.adminToken === 'string' ? body.adminToken : '';
+  if (!suppliedToken || !await isValidAdminToken(suppliedToken, serviceRoleKey)) {
+    return json(401, { error: 'Admin session expired or is invalid. Sign in again.' });
   }
 
   if (action === 'data') {
     const searchValue = typeof body.search === 'string' ? body.search.trim().slice(0, 120) : '';
-    const [overviewResult, usersResult, depositsResult, ledgerResult, methodsResult, applicationsResult, auditResult, settingsResult] = await Promise.all([
+    const [overviewResult, usersResult, pendingDepositsResult, approvedDepositsResult, rejectedDepositsResult,
+      ledgerResult, methodsResult, applicationsResult, auditResult, settingsResult] = await Promise.all([
       serviceClient.rpc('admin_overview'),
       serviceClient.rpc('admin_list_users', { p_search: searchValue || null, p_limit: 100, p_offset: 0 }),
-      serviceClient.rpc('admin_list_deposits', { p_status: null, p_limit: 100 }),
+      serviceClient.rpc('admin_list_deposits', { p_status: 'pending', p_limit: 100 }),
+      serviceClient.rpc('admin_list_deposits', { p_status: 'approved', p_limit: 50 }),
+      serviceClient.rpc('admin_list_deposits', { p_status: 'rejected', p_limit: 50 }),
       serviceClient.rpc('admin_list_ledger', { p_limit: 100 }),
       serviceClient.from('payment_methods').select('id,code,display_name,receiver_name,receiver_account,instructions,enabled').order('display_name'),
       serviceClient.from('card_applications').select('id,user_id,status,admin_note,created_at,profiles(full_name)').order('created_at', { ascending: false }).limit(100),
       serviceClient.from('audit_logs').select('id,actor_id,action,entity_type,entity_id,metadata,created_at').order('created_at', { ascending: false }).limit(60),
       serviceClient.from('platform_settings').select('id,bdt_per_usd,conversion_fee_bps,min_deposit_bdt,max_deposit_bdt,referral_reward_cents').eq('id', 1).maybeSingle(),
     ]);
-    const queryError = [overviewResult.error, usersResult.error, depositsResult.error, ledgerResult.error,
-      methodsResult.error, applicationsResult.error, auditResult.error, settingsResult.error].find(Boolean);
+    const queryError = [overviewResult.error, usersResult.error, pendingDepositsResult.error,
+      approvedDepositsResult.error, rejectedDepositsResult.error, ledgerResult.error, methodsResult.error,
+      applicationsResult.error, auditResult.error, settingsResult.error].find(Boolean);
     if (queryError) {
       console.error('verify-admin could not load admin data', queryError.message);
       return json(500, { error: 'Admin data could not be loaded. Please try again.' });
     }
+    const reviewedDeposits = [...(approvedDepositsResult.data || []), ...(rejectedDepositsResult.data || [])]
+      .sort((left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime());
     return json(200, {
       ok: true,
       data: {
         overview: overviewResult.data ?? null,
         users: usersResult.data || [],
-        deposits: depositsResult.data || [],
+        deposits: [...(pendingDepositsResult.data || []), ...reviewedDeposits],
         ledger: ledgerResult.data || [],
         methods: methodsResult.data || [],
         applications: applicationsResult.data || [],

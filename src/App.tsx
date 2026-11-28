@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import {
   Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, BadgeCheck, Banknote,
@@ -10,7 +10,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { errorMessage, isSupabaseConfigured, supabase } from './lib/supabase';
-import { isAdminHostLocation } from './lib/admin-host';
+import { isAdminPath } from './lib/admin-host';
 import { quoteDeposit } from './lib/finance';
 import type {
   AdminCardApplication, AdminDeposit, AdminLedgerEntry, AdminOverview, AdminUser,
@@ -18,7 +18,7 @@ import type {
   PaymentMethod, PlatformSettings, Profile, ReferralSummary,
 } from './types';
 
-type View = 'overview' | 'cards' | 'activity' | 'rewards' | 'admin';
+type View = 'overview' | 'cards' | 'activity' | 'rewards';
 type Toast = { title: string; body?: string; kind: 'success' | 'error' | 'info' } | null;
 
 type AdminData = {
@@ -36,7 +36,7 @@ const emptyAdminData: AdminData = {
   overview: null, users: [], deposits: [], ledger: [], methods: [], applications: [], audit: [], settings: null,
 };
 
-const navItems: { id: Exclude<View, 'admin'>; label: string; icon: LucideIcon }[] = [
+const navItems: { id: View; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: 'Overview', icon: Home },
   { id: 'cards', label: 'Virtual card', icon: CreditCard },
   { id: 'activity', label: 'Activity', icon: Activity },
@@ -51,9 +51,15 @@ const taka = (amount: number | null | undefined) => new Intl.NumberFormat('en-BD
   style: 'currency', currency: 'BDT', maximumFractionDigits: 0,
 }).format(Number(amount) || 0);
 
-const dateLabel = (value: string) => new Intl.DateTimeFormat('en-GB', {
+const dateFormatter = new Intl.DateTimeFormat('en-GB', {
   day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
-}).format(new Date(value));
+});
+
+const dateLabel = (value: string | null | undefined) => {
+  if (!value) return 'Date unavailable';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Date unavailable' : dateFormatter.format(date);
+};
 
 const initials = (name: string | undefined) => (name || 'S D')
   .trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase() || '').join('');
@@ -118,11 +124,11 @@ function AuthScreen({
 }: {
   onSignIn: (email: string, password: string) => Promise<void>;
   onSignUp: (name: string, email: string, password: string, referral: string) => Promise<void>;
-  onAdmin: (key: string) => Promise<void>;
+  onAdmin?: (key: string) => Promise<void>;
   busy: boolean; error: string; message: string; referralCode: string; configured: boolean;
   adminOnly?: boolean;
 }) {
-  const [mode, setMode] = useState<'signin' | 'signup' | 'admin'>(adminOnly ? 'admin' : 'signin');
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -134,8 +140,11 @@ function AuthScreen({
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (adminOnly) {
+      if (onAdmin) await onAdmin(adminKey);
+      return;
+    }
     if (mode === 'signup') await onSignUp(name, email, password, referral);
-    else if (mode === 'admin') await onAdmin(adminKey);
     else await onSignIn(email, password);
   };
 
@@ -168,20 +177,19 @@ function AuthScreen({
             <span className="secure-chip"><LockKeyhole size={12} /> ENCRYPTED SESSION</span>
           </div>
           <div className="auth-title">
-            <p className="eyebrow">{mode === 'admin' ? 'RESTRICTED ACCESS' : 'WELCOME TO SIAM'}</p>
-            <h2>{adminOnly ? 'Admin sign in' : mode === 'signup' ? 'Create your account' : mode === 'admin' ? 'Admin sign in' : 'Welcome back'}</h2>
-            <p>{adminOnly ? 'Enter the administrator key to open the control room.' : mode === 'signup' ? 'Start with a secure, personal USD wallet.' : mode === 'admin' ? 'Enter the server-verified administrator key.' : 'Sign in to your dollar wallet.'}</p>
+            <p className="eyebrow">{adminOnly ? 'RESTRICTED ACCESS' : 'WELCOME TO SIAM'}</p>
+            <h2>{adminOnly ? 'Admin sign in' : mode === 'signup' ? 'Create your account' : 'Welcome back'}</h2>
+            <p>{adminOnly ? 'Enter the administrator key to open the control room.' : mode === 'signup' ? 'Start with a secure, personal USD wallet.' : 'Sign in to your dollar wallet.'}</p>
           </div>
           {!adminOnly && <div className="auth-tabs" role="tablist" aria-label="Authentication options">
             <button className={mode === 'signin' ? 'active' : ''} onClick={() => setMode('signin')} type="button">Sign in</button>
             <button className={mode === 'signup' ? 'active' : ''} onClick={() => setMode('signup')} type="button">Create account</button>
-            <button className={mode === 'admin' ? 'active' : ''} onClick={() => setMode('admin')} type="button"><ShieldCheck size={13} /> Admin</button>
           </div>}
           {error && <div className="inline-alert inline-alert-error"><TriangleAlert size={15} /><span>{error}</span></div>}
           {message && <div className="inline-alert inline-alert-success"><CheckCircle2 size={15} /><span>{message}</span></div>}
           {!configured && <div className="inline-alert inline-alert-warn"><TriangleAlert size={15} /><span>Supabase is not configured for this environment. Add the VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY environment variables to enable sign in.</span></div>}
           <form className="auth-form" onSubmit={submit}>
-            {mode === 'admin' ? (
+            {adminOnly ? (
               <label className="field">
                 <span className="field-label">Administrator key</span>
                 <span className="password-wrap">
@@ -203,12 +211,12 @@ function AuthScreen({
               {mode === 'signup' && <Field label="Referral code" value={referral} onChange={setReferral} placeholder="Optional" autoComplete="off" />}
             </>}
             <button className="button button-primary button-full auth-submit" type="submit" disabled={busy || !configured}>
-              {busy ? <LoaderCircle size={17} className="spin" /> : mode === 'admin' ? <ShieldCheck size={16} /> : mode === 'signup' ? <Sparkles size={16} /> : <ArrowRight size={16} />}
-              <span>{busy ? (mode === 'admin' ? 'Checking key…' : 'Securing your session…') : mode === 'admin' ? 'Open Admin Panel' : mode === 'signup' ? 'Create secure account' : 'Sign in to wallet'}</span>
+              {busy ? <LoaderCircle size={17} className="spin" /> : adminOnly ? <ShieldCheck size={16} /> : mode === 'signup' ? <Sparkles size={16} /> : <ArrowRight size={16} />}
+              <span>{busy ? (adminOnly ? 'Checking key…' : 'Securing your session…') : adminOnly ? 'Open Admin Panel' : mode === 'signup' ? 'Create secure account' : 'Sign in to wallet'}</span>
             </button>
           </form>
-          <div className="auth-assurance"><ShieldCheck size={14} /><span>{mode === 'admin' ? 'Admin actions stay behind the server-verified key' : 'Protected with Supabase Auth and row-level security'}</span></div>
-          <div className="auth-legal">{mode === 'admin' ? 'The admin key is never stored in the public database or client bundle.' : 'By continuing, you agree to use SIAM DOLLAR responsibly. Deposits stay pending until manually verified.'}</div>
+          <div className="auth-assurance"><ShieldCheck size={14} /><span>{adminOnly ? 'Admin actions stay behind the server-verified key' : 'Protected with Supabase Auth and row-level security'}</span></div>
+          <div className="auth-legal">{adminOnly ? 'The admin key is never stored in the public database or client bundle.' : 'By continuing, you agree to use SIAM DOLLAR responsibly. Deposits stay pending until manually verified.'}</div>
         </div>
       </div>
     </div>
@@ -237,9 +245,10 @@ function App() {
   const [adminData, setAdminData] = useState<AdminData>(emptyAdminData);
   const [adminLoading, setAdminLoading] = useState(false);
   const [adminSearch, setAdminSearch] = useState('');
+  const userDataRequestId = useRef(0);
+  const adminRequestId = useRef(0);
   const [showDeposit, setShowDeposit] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
-  const [showAdminGate, setShowAdminGate] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authMessage, setAuthMessage] = useState('');
@@ -247,12 +256,12 @@ function App() {
   const [balanceHidden, setBalanceHidden] = useState(false);
 
   const user = session?.user ?? null;
-  const isAdminHost = isAdminHostLocation(window.location.hostname, window.location.pathname, import.meta.env.DEV);
+  const isAdminRoute = isAdminPath(window.location.pathname);
   const referralCode = useMemo(() => new URLSearchParams(window.location.search).get('ref')?.toUpperCase() ?? '', []);
 
   useEffect(() => {
-    document.title = isAdminHost ? 'SIAM DOLLAR Admin · Secure Control Room' : 'SIAM DOLLAR · Your dollar wallet';
-  }, [isAdminHost]);
+    document.title = isAdminRoute ? 'SIAM DOLLAR Admin · Secure Control Room' : 'SIAM DOLLAR · Your dollar wallet';
+  }, [isAdminRoute]);
 
   const notify = useCallback((title: string, kind: NonNullable<Toast>['kind'] = 'success', body?: string) => {
     setToast({ title, kind, body });
@@ -260,50 +269,69 @@ function App() {
   }, []);
 
   const refreshUserData = useCallback(async (userId: string) => {
+    if (isAdminRoute) return;
+    const requestId = ++userDataRequestId.current;
+    setLoadingMoreActivity(false);
     setDataLoading(true);
-    if (isAdminHost) {
-      setDataLoading(false);
-      return;
+    try {
+      const [profileResult, walletResult, settingsResult, methodsResult, entriesResult, depositsResult, cardsResult, applicationsResult, referralResult] = await Promise.all([
+        supabase.from('profiles').select('id,full_name,phone,status,referral_code,created_at').eq('id', userId).maybeSingle(),
+        supabase.from('wallets').select('balance_cents').eq('user_id', userId).maybeSingle(),
+        supabase.from('platform_settings').select('id,bdt_per_usd,conversion_fee_bps,min_deposit_bdt,max_deposit_bdt,referral_reward_cents').eq('id', 1).maybeSingle(),
+        supabase.from('payment_methods').select('id,code,display_name,receiver_name,receiver_account,instructions,enabled').eq('enabled', true).order('display_name'),
+        supabase.from('ledger_entries').select('id,entry_type,amount_cents,balance_after_cents,description,created_at').order('created_at', { ascending: false }).order('id', { ascending: false }).limit(60),
+        supabase.from('deposit_requests').select('id,amount_bdt,method_code,net_usd_cents,status,created_at,admin_note').order('created_at', { ascending: false }).limit(60),
+        supabase.from('cards').select('id,network,last_four,cardholder_name,currency,status,spending_limit_cents,controls_supported,created_at').order('created_at', { ascending: false }),
+        supabase.from('card_applications').select('id,user_id,status,admin_note,created_at').eq('user_id', userId).order('created_at', { ascending: false }),
+        supabase.rpc('my_referral_summary'),
+      ]);
+      const queryError = [profileResult.error, walletResult.error, settingsResult.error, methodsResult.error,
+        entriesResult.error, depositsResult.error, cardsResult.error, applicationsResult.error, referralResult.error].find(Boolean);
+      if (queryError) throw queryError;
+      if (requestId !== userDataRequestId.current) return;
+
+      setProfile((profileResult.data as Profile | null) ?? null);
+      setBalanceCents(Number(walletResult.data?.balance_cents) || 0);
+      setSettings((settingsResult.data as PlatformSettings | null) ?? null);
+      setMethods((methodsResult.data || []) as PaymentMethod[]);
+      setEntries((entriesResult.data || []) as LedgerEntry[]);
+      setHasMoreActivity((entriesResult.data || []).length === 60);
+      setDeposits((depositsResult.data || []) as DepositRequest[]);
+      setCards((cardsResult.data || []) as CardRecord[]);
+      setApplications((applicationsResult.data || []) as CardApplication[]);
+      setReferralSummary((referralResult.data as ReferralSummary | null) ?? null);
+    } catch (error) {
+      if (requestId === userDataRequestId.current) {
+        notify('Wallet could not be refreshed', 'error', await readableError(error));
+      }
+    } finally {
+      if (requestId === userDataRequestId.current) setDataLoading(false);
     }
-    const [profileResult, walletResult, settingsResult, methodsResult, entriesResult, depositsResult, cardsResult, applicationsResult, referralResult] = await Promise.all([
-      supabase.from('profiles').select('id,full_name,phone,status,referral_code,created_at').eq('id', userId).maybeSingle(),
-      supabase.from('wallets').select('balance_cents').eq('user_id', userId).maybeSingle(),
-      supabase.from('platform_settings').select('id,bdt_per_usd,conversion_fee_bps,min_deposit_bdt,max_deposit_bdt,referral_reward_cents').eq('id', 1).maybeSingle(),
-      supabase.from('payment_methods').select('id,code,display_name,receiver_name,receiver_account,instructions,enabled').eq('enabled', true).order('display_name'),
-      supabase.from('ledger_entries').select('id,entry_type,amount_cents,balance_after_cents,description,created_at').order('created_at', { ascending: false }).order('id', { ascending: false }).limit(60),
-      supabase.from('deposit_requests').select('id,amount_bdt,method_code,net_usd_cents,status,created_at,admin_note').order('created_at', { ascending: false }).limit(60),
-      supabase.from('cards').select('id,network,last_four,cardholder_name,currency,status,spending_limit_cents,controls_supported,created_at').order('created_at', { ascending: false }),
-      supabase.from('card_applications').select('id,user_id,status,admin_note,created_at').eq('user_id', userId).order('created_at', { ascending: false }),
-      supabase.rpc('my_referral_summary'),
-    ]);
-    if (profileResult.data) setProfile(profileResult.data as Profile);
-    if (walletResult.data) setBalanceCents(Number(walletResult.data.balance_cents) || 0);
-    if (settingsResult.data) setSettings(settingsResult.data as PlatformSettings);
-    setMethods((methodsResult.data || []) as PaymentMethod[]);
-    setEntries((entriesResult.data || []) as LedgerEntry[]);
-    setHasMoreActivity((entriesResult.data || []).length === 60);
-    setDeposits((depositsResult.data || []) as DepositRequest[]);
-    setCards((cardsResult.data || []) as CardRecord[]);
-    setApplications((applicationsResult.data || []) as CardApplication[]);
-    if (referralResult.data) setReferralSummary(referralResult.data as ReferralSummary);
-    setDataLoading(false);
-  }, [isAdminHost]);
+  }, [isAdminRoute, notify]);
 
   const loadMoreActivity = useCallback(async () => {
     const cursor = entries.at(-1);
-    if (!user || !cursor || !hasMoreActivity || loadingMoreActivity) return;
+    const userId = user?.id;
+    if (!userId || !cursor || !hasMoreActivity || loadingMoreActivity) return;
+    const requestId = userDataRequestId.current;
     setLoadingMoreActivity(true);
-    const { data, error } = await supabase.from('ledger_entries')
-      .select('id,entry_type,amount_cents,balance_after_cents,description,created_at')
-      .or(`created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`)
-      .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(60);
-    if (error) notify('Could not load more activity', 'error', error.message);
-    else {
+    try {
+      const { data, error } = await supabase.from('ledger_entries')
+        .select('id,entry_type,amount_cents,balance_after_cents,description,created_at')
+        .or(`created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`)
+        .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(60);
+      if (error) throw error;
+      if (requestId !== userDataRequestId.current || user?.id !== userId) return;
       const page = (data || []) as LedgerEntry[];
       setEntries((current) => [...current, ...page.filter((entry) => !current.some((existing) => existing.id === entry.id))]);
       setHasMoreActivity(page.length === 60);
+    } catch (error) {
+      if (requestId === userDataRequestId.current && user?.id === userId) {
+        notify('Could not load more activity', 'error', await readableError(error));
+      }
+    } finally {
+      if (requestId === userDataRequestId.current) setLoadingMoreActivity(false);
     }
-    setLoadingMoreActivity(false);
   }, [entries, hasMoreActivity, loadingMoreActivity, notify, user?.id]);
 
   const verifyAdminKey = async (key: string, action: Record<string, unknown>) => {
@@ -326,25 +354,29 @@ function App() {
 
   const refreshAdminData = useCallback(async (search: string | null = null, key = adminAccessKey) => {
     if (!key) return;
+    const requestId = ++adminRequestId.current;
     setAdminLoading(true);
     try {
       const response = await verifyAdminKey(key, { action: 'data', search: search || '' });
-      const data = response.data as AdminData;
-      if (!data) throw new Error('Admin data could not be loaded. Please try again.');
+      if (requestId !== adminRequestId.current || key !== adminAccessKey) return;
+      const data = response.data as AdminData | null;
+      if (!data || typeof data !== 'object') throw new Error('Admin data could not be loaded. Please try again.');
       setAdminData({
         overview: (data.overview as AdminOverview | null) ?? null,
-        users: (data.users || []) as AdminUser[],
-        deposits: (data.deposits || []) as AdminDeposit[],
-        ledger: (data.ledger || []) as AdminLedgerEntry[],
-        methods: (data.methods || []) as PaymentMethod[],
-        applications: (data.applications || []) as AdminCardApplication[],
-        audit: (data.audit || []) as AuditLog[],
+        users: Array.isArray(data.users) ? data.users as AdminUser[] : [],
+        deposits: Array.isArray(data.deposits) ? data.deposits as AdminDeposit[] : [],
+        ledger: Array.isArray(data.ledger) ? data.ledger as AdminLedgerEntry[] : [],
+        methods: Array.isArray(data.methods) ? data.methods as PaymentMethod[] : [],
+        applications: Array.isArray(data.applications) ? data.applications as AdminCardApplication[] : [],
+        audit: Array.isArray(data.audit) ? data.audit as AuditLog[] : [],
         settings: (data.settings as PlatformSettings | null) ?? null,
       });
     } catch (error) {
-      notify('Admin data could not be loaded', 'error', await readableError(error));
+      if (requestId === adminRequestId.current) {
+        notify('Admin data could not be loaded', 'error', await readableError(error));
+      }
     } finally {
-      setAdminLoading(false);
+      if (requestId === adminRequestId.current) setAdminLoading(false);
     }
   }, [adminAccessKey, notify]);
 
@@ -371,6 +403,7 @@ function App() {
 
   useEffect(() => {
     if (!user) {
+      userDataRequestId.current += 1;
       setProfile(null);
       setBalanceCents(0);
       setSettings(null);
@@ -428,13 +461,13 @@ function App() {
   const verifyAdmin = async (key: string) => {
     setAuthBusy(true); setAuthError(''); setAuthMessage('');
     try {
-      if (!key.trim()) throw new Error('Enter the administrator key to continue.');
-      const response = await verifyAdminKey(key, { action: 'check' });
+      const normalizedKey = key.trim();
+      if (!normalizedKey) throw new Error('Enter the administrator key to continue.');
+      const response = await verifyAdminKey(normalizedKey, { action: 'check' });
       if (!response.ok) throw new Error('Administrator access could not be confirmed. Please try again.');
-      setAdminAccessKey(key);
+      adminRequestId.current += 1;
+      setAdminAccessKey(normalizedKey);
       setIsAdmin(true);
-      setActiveView('admin');
-      setShowAdminGate(false);
       setAuthMessage('Administrator access verified.');
       notify('Admin access verified', 'success', 'Your control room is ready.');
     } catch (error) {
@@ -443,12 +476,18 @@ function App() {
   };
 
   const signOut = async () => {
-    const { error } = await supabase.auth.signOut();
-    if (error) notify('Sign out failed', 'error', error.message);
-    else notify('Signed out securely', 'success');
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      notify('Signed out securely', 'success');
+    } catch (error) {
+      notify('Sign out failed', 'error', await readableError(error));
+    }
   };
 
   const clearAdminAccess = () => {
+    adminRequestId.current += 1;
+    setAdminLoading(false);
     setAdminAccessKey('');
     setIsAdmin(false);
     setAdminData(emptyAdminData);
@@ -523,12 +562,12 @@ function App() {
     void refreshAdminData(value || null, adminAccessKey);
   }, [adminAccessKey, refreshAdminData]);
 
-  if (initialising) return <LoadingScreen admin={isAdminHost} />;
-  if (!user && !isAdminHost) {
+  if (initialising) return <LoadingScreen admin={isAdminRoute} />;
+  if (!user && !isAdminRoute) {
     return (
       <>
         <AuthScreen
-          onSignIn={signIn} onSignUp={signUp} onAdmin={verifyAdmin} busy={authBusy}
+          onSignIn={signIn} onSignUp={signUp} busy={authBusy}
           error={authError} message={authMessage} referralCode={referralCode} configured={isSupabaseConfigured}
         />
         {toast && <ToastMessage toast={toast} onClose={() => setToast(null)} />}
@@ -537,12 +576,9 @@ function App() {
   }
 
   const firstName = profile?.full_name?.trim().split(/\s+/)[0] || user?.email?.split('@')[0] || 'there';
-  const changeView = (view: View) => {
-    if (view === 'admin' && !isAdmin) { setShowAdminGate(true); return; }
-    setActiveView(view);
-  };
+  const changeView = (view: View) => setActiveView(view);
 
-  if (isAdminHost) {
+  if (isAdminRoute) {
     if (!isAdmin) return (
       <>
         <AuthScreen
@@ -555,13 +591,13 @@ function App() {
     );
     return (
       <>
-        <div className="app-shell admin-host-shell">
+        <div className="app-shell admin-route-shell">
           <aside className="sidebar">
             <div className="sidebar-brand"><Brand /></div>
             <div className="workspace-label"><span className="workspace-indicator" /> SECURE ADMIN</div>
             <div className="sidebar-bottom">
               <div className="sidebar-security"><div className="security-icon"><Fingerprint size={16} /></div><div><strong>Admin workspace</strong><span>Server-verified · audited</span></div><BadgeCheck size={14} /></div>
-              <div className="account-button admin-host-account"><span className="avatar">{initials('Administrator')}</span><span className="account-text"><strong>Administrator</strong><small>Key access only</small></span></div>
+              <div className="account-button admin-route-account"><span className="avatar">{initials('Administrator')}</span><span className="account-text"><strong>Administrator</strong><small>Key access only</small></span></div>
               <button className="signout-button" onClick={clearAdminAccess}><LogOut size={15} /> Close admin session</button>
             </div>
           </aside>
@@ -598,10 +634,6 @@ function App() {
               <Icon size={18} strokeWidth={1.8} /><span>{label}</span>{id === 'activity' && deposits.some((item) => item.status === 'pending') && <i className="nav-ping" />}
             </button>
           ))}
-          <div className="nav-divider" />
-          <button className={`nav-item${activeView === 'admin' ? ' active' : ''}`} onClick={() => changeView('admin')}>
-            <ShieldCheck size={18} strokeWidth={1.8} /><span>{isAdmin ? 'Control room' : 'Admin portal'}</span>{isAdmin && <span className="admin-pill">ADMIN</span>}
-          </button>
         </nav>
         <div className="sidebar-bottom">
           <div className="sidebar-security"><div className="security-icon"><Fingerprint size={16} /></div><div><strong>Protected wallet</strong><span>RLS secured · USD ledger</span></div><BadgeCheck size={14} /></div>
@@ -617,7 +649,7 @@ function App() {
       <div className="app-main">
         <header className="topbar">
           <div className="mobile-brand"><Brand compact /><span>SIAM DOLLAR</span></div>
-          <div className="topbar-context"><span className="topbar-kicker">YOUR MONEY, IN FOCUS</span><span className="topbar-title">{activeView === 'overview' ? 'Wallet overview' : activeView === 'cards' ? 'Virtual card' : activeView === 'activity' ? 'Activity' : activeView === 'rewards' ? 'Rewards' : 'Control room'}</span></div>
+          <div className="topbar-context"><span className="topbar-kicker">YOUR MONEY, IN FOCUS</span><span className="topbar-title">{activeView === 'overview' ? 'Wallet overview' : activeView === 'cards' ? 'Virtual card' : activeView === 'activity' ? 'Activity' : 'Rewards'}</span></div>
           <div className="topbar-actions">
             <span className="secure-status"><span className="status-dot" /> SECURE</span>
             <button className="topbar-profile" onClick={() => setShowProfile(true)} aria-label="Open profile"><span className="avatar avatar-small">{initials(profile?.full_name)}</span><ChevronDown size={14} /></button>
@@ -635,12 +667,6 @@ function App() {
           {activeView === 'cards' && <CardsView cards={cards} applications={applications} busy={mutationBusy} onRequest={() => void submitCardApplication()} />}
           {activeView === 'activity' && <ActivityView entries={entries} deposits={deposits} hasMore={hasMoreActivity} loadingMore={loadingMoreActivity} onLoadMore={() => void loadMoreActivity()} />}
           {activeView === 'rewards' && <RewardsView summary={referralSummary} settings={settings} />}
-          {activeView === 'admin' && isAdmin && <AdminView
-            data={adminData} loading={adminLoading} busy={mutationBusy} onReload={() => void refreshAdminData(adminSearch || null)}
-            search={adminSearch} onSearchChange={handleAdminSearchChange}
-            onRpc={adminRpc} onExport={() => exportLedger(adminData.ledger)}
-          />}
-          {activeView === 'admin' && !isAdmin && <div className="access-card"><div className="access-icon"><KeyRound size={22} /></div><h2>Admin access required</h2><p>Verify your master key to open the protected control room.</p><button className="button button-primary" onClick={() => setShowAdminGate(true)}>Verify access <ArrowRight size={16} /></button></div>}
         </main>
         <footer className="app-footer"><span>SIAM DOLLAR</span><span><LockKeyhole size={12} /> Private, audited, yours.</span></footer>
       </div>
@@ -651,12 +677,10 @@ function App() {
             <Icon size={19} strokeWidth={1.9} /><span>{label === 'Virtual card' ? 'Card' : label === 'Overview' ? 'Home' : label}</span>
           </button>
         ))}
-        <button className={activeView === 'admin' ? 'active' : ''} onClick={() => changeView('admin')} aria-label="Admin portal"><ShieldCheck size={19} strokeWidth={1.9} /><span>Admin</span></button>
       </nav>
 
       {showDeposit && <DepositModal methods={methods} settings={settings} busy={mutationBusy} onClose={() => setShowDeposit(false)} onSubmit={submitDeposit} />}
       {showProfile && <ProfileModal user={user!} profile={profile} busy={mutationBusy} onClose={() => setShowProfile(false)} onSave={updateProfile} onSignOut={() => void signOut()} />}
-      {showAdminGate && <AdminGateModal busy={authBusy} error={authError} onClose={() => { setShowAdminGate(false); setAuthError(''); }} onVerify={verifyAdmin} />}
       {toast && <ToastMessage toast={toast} onClose={() => setToast(null)} />}
     </div>
   );
@@ -857,12 +881,26 @@ function DepositModal({ methods, settings, busy, onClose, onSubmit }: {
   const [methodCode, setMethodCode] = useState(methods[0]?.code || 'bkash');
   const [phone, setPhone] = useState('');
   const [reference, setReference] = useState('');
+  const [accountCopied, setAccountCopied] = useState(false);
+  const [clipboardUnavailable, setClipboardUnavailable] = useState(false);
   const enabledMethods = methods.filter((method) => method.enabled && method.receiver_account && method.receiver_name);
   const method = enabledMethods.find((item) => item.code === methodCode) || enabledMethods[0];
   const amountNumber = Number(amount);
   const quote = quoteDeposit(amountNumber, settings?.bdt_per_usd, settings?.conversion_fee_bps || 0);
   const estimated = quote?.netCents || 0;
   const canDeposit = Boolean(quote && settings?.bdt_per_usd && enabledMethods.length && amountNumber >= Number(settings.min_deposit_bdt) && amountNumber <= Number(settings.max_deposit_bdt));
+  const copyAccount = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard access unavailable.');
+      await navigator.clipboard.writeText(method?.receiver_account || '');
+      setAccountCopied(true);
+      setClipboardUnavailable(false);
+      window.setTimeout(() => setAccountCopied(false), 1800);
+    } catch {
+      setAccountCopied(false);
+      setClipboardUnavailable(true);
+    }
+  };
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!method || !canDeposit) return;
@@ -884,7 +922,7 @@ function DepositModal({ methods, settings, busy, onClose, onSubmit }: {
             </button>;
           })}
         </div>
-        {method && <div className="payment-destination"><div><span className="eyebrow">SEND TO · {method.display_name.toUpperCase()}</span><strong>{method.receiver_account}</strong><small>{method.receiver_name}</small></div><button type="button" className="icon-button" aria-label="Copy account number" onClick={() => void navigator.clipboard.writeText(method.receiver_account || '')}><Copy size={15} /></button>{method.instructions && <p>{method.instructions}</p>}</div>}
+        {method && <div className="payment-destination"><div><span className="eyebrow">SEND TO · {method.display_name.toUpperCase()}</span><strong>{method.receiver_account}</strong><small>{method.receiver_name}</small></div><button type="button" className="icon-button" aria-label={accountCopied ? 'Account number copied' : 'Copy account number'} onClick={() => void copyAccount()}>{accountCopied ? <Check size={15} /> : <Copy size={15} />}</button>{method.instructions && <p>{method.instructions}</p>}{clipboardUnavailable && <small className="field-hint">Clipboard unavailable; please copy the account number manually.</small>}</div>}
         <div className="estimate-box"><div><span>Estimated wallet credit</span><strong>{currency(estimated)}</strong></div><small>{settings?.bdt_per_usd ? `Rate ${new Intl.NumberFormat('en-BD', { maximumFractionDigits: 4 }).format(settings.bdt_per_usd)} BDT/USD · ${((settings.conversion_fee_bps || 0) / 100).toFixed(2)}% fee` : 'Waiting for exchange rate'}</small><span className="estimate-shield"><ShieldCheck size={14} /></span></div>
         <div className="deposit-form-grid"><Field label="Sender phone number" value={phone} onChange={setPhone} type="tel" inputMode="tel" placeholder="01XXXXXXXXX" required /><Field label="Payment reference" value={reference} onChange={setReference} placeholder="Transaction ID" required /></div>
         <div className="deposit-trust-note"><LockKeyhole size={14} /><span>Your request remains pending until an administrator verifies the transfer. No balance is credited on submission.</span></div>
@@ -910,21 +948,6 @@ function ProfileModal({ user, profile, busy, onClose, onSave, onSignOut }: {
       <div className="profile-status-line"><span>Account status</span><StatusBadge status={profile?.status || 'active'} /></div>
       <button className="button button-primary button-full" disabled={busy || !name.trim()}>{busy ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />} Save profile</button>
       <button className="button button-quiet button-full" type="button" onClick={onSignOut}><LogOut size={15} /> Sign out of this device</button>
-    </form>
-  </ModalFrame>;
-}
-
-function AdminGateModal({ busy, error, onClose, onVerify }: {
-  busy: boolean; error: string; onClose: () => void; onVerify: (key: string) => Promise<void>;
-}) {
-  const [key, setKey] = useState('');
-  const submit = async (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); await onVerify(key); };
-  return <ModalFrame onClose={onClose} wide={false}>
-    <div className="modal-heading"><div className="modal-heading-icon admin-modal-icon"><ShieldCheck size={18} /></div><div><p className="eyebrow">RESTRICTED AREA</p><h2>Admin access</h2><p>Enter the administrator key to continue.</p></div><button className="modal-close" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
-    {error && <div className="inline-alert inline-alert-error modal-alert"><TriangleAlert size={15} /><span>{error}</span></div>}
-    <form className="profile-form" onSubmit={submit}>
-      <label className="field"><span className="field-label">Administrator key</span><span className="password-wrap"><span className="field-prefix"><KeyRound size={15} /></span><input autoComplete="off" maxLength={256} type="password" value={key} onChange={(event) => setKey(event.target.value)} placeholder="Enter your admin key" required /></span><small className="field-hint">Verified server-side and held in memory only for this session.</small></label>
-      <button className="button button-primary button-full" disabled={busy}>{busy ? <LoaderCircle size={16} className="spin" /> : <ShieldCheck size={16} />} Open control room</button>
     </form>
   </ModalFrame>;
 }

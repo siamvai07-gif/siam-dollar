@@ -22,7 +22,7 @@ Vercel only needs the public project URL and publishable client key:
 - `VITE_SUPABASE_URL`
 - `VITE_SUPABASE_PUBLISHABLE_KEY`
 
-Customer accounts continue to use Supabase email/password sign-in. Admins can open `/admin` directly and enter only the server-verified key; no customer account or email/password is required. The key remains in memory only for the current admin session, and each admin data request/action is checked by the Edge Function. The customer wallet remains on `siam-dollar.vercel.app`; the admin panel is served at `siam-dollar.vercel.app/admin` by the existing SPA rewrite.
+Customer accounts continue to use Supabase email/password sign-in. The public customer UI has no admin login option or link; administrators must open `/admin` directly and enter only the server-verified key. No customer account or email/password is required. The key remains in memory only for the current admin session, and each admin data request/action is checked by the Edge Function. The customer wallet remains on `siam-dollar.vercel.app`; `/admin` is served from a dedicated generated static entry, with the SPA rewrite retained as a fallback.
 
 ## Financial and integration boundaries
 

@@ -1,25 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { isAdminHostLocation } from './admin-host';
+import { isAdminPath } from './admin-host';
 
-describe('isAdminHostLocation', () => {
-  it('opens the admin route directly on the production wallet domain', () => {
-    expect(isAdminHostLocation('siam-dollar.vercel.app', '/admin', false)).toBe(true);
-    expect(isAdminHostLocation('SIAM-DOLLAR.VERCEL.APP.', '/admin/audit', false)).toBe(true);
+describe('isAdminPath', () => {
+  it('allows the dedicated admin path with or without a trailing slash', () => {
+    expect(isAdminPath('/admin')).toBe(true);
+    expect(isAdminPath('/admin/')).toBe(true);
   });
 
-  it('also recognizes the existing dedicated admin hostname', () => {
-    expect(isAdminHostLocation('admin.siam-dollar.vercel.app', '/', false)).toBe(true);
-  });
-
-  it('does not treat the customer home page or unrelated production host as admin', () => {
-    expect(isAdminHostLocation('siam-dollar.vercel.app', '/', false)).toBe(false);
-    expect(isAdminHostLocation('example.com', '/admin', false)).toBe(false);
-  });
-
-  it('allows the explicit admin route during local development', () => {
-    expect(isAdminHostLocation('localhost', '/admin', true)).toBe(true);
-    expect(isAdminHostLocation('localhost', '/admin/audit', true)).toBe(true);
-    expect(isAdminHostLocation('localhost', '/administrator', true)).toBe(false);
-    expect(isAdminHostLocation('localhost', '/admin', false)).toBe(false);
+  it('does not allow an admin login on a public or unrelated path', () => {
+    expect(isAdminPath('/')).toBe(false);
+    expect(isAdminPath('/signin')).toBe(false);
+    expect(isAdminPath('/administrator')).toBe(false);
+    expect(isAdminPath('/admin/audit')).toBe(false);
+    expect(isAdminPath('/admin.html')).toBe(false);
   });
 });

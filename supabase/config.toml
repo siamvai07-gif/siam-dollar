@@ -1,0 +1,4 @@
+project_id = "siam-dollar"
+
+[functions.verify-admin]
+verify_jwt = false

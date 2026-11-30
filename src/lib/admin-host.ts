@@ -1,11 +1,5 @@
-const PRIMARY_HOST = 'siam-dollar.vercel.app';
-const ADMIN_HOST = 'admin.siam-dollar.vercel.app';
-
-export function isAdminHostLocation(hostname: string, pathname: string, isDevelopment: boolean) {
-  const normalizedHostname = hostname.toLowerCase().replace(/\.$/, '');
-  const isAdminPath = pathname === '/admin' || pathname.startsWith('/admin/');
-
-  return normalizedHostname === ADMIN_HOST
-    || (normalizedHostname === PRIMARY_HOST && isAdminPath)
-    || (isDevelopment && isAdminPath);
+// Route by pathname only so /admin is independent of Vercel previews,
+// custom domains, and Vite's SPA fallback host.
+export function isAdminPath(pathname: string) {
+  return pathname === '/admin' || pathname === '/admin/';
 }

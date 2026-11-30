@@ -15,14 +15,14 @@ npm run dev
 
 ## Supabase setup
 
-The application uses the existing Supabase project. Apply migrations in `supabase/migrations` in filename order and deploy `verify-admin` with JWT verification disabled; the function validates the admin key itself before doing any privileged work. Set `ADMIN_ACCESS_KEY` in Supabase's server-side secret manager. Do not put that key, a service-role key, or database credentials in client code or Vercel `VITE_` variables.
+The application uses the existing Supabase project. Apply migrations in `supabase/migrations` in filename order and deploy `verify-admin` with JWT verification disabled; the function validates the admin key during sign-in and a signed short-lived token on subsequent privileged requests. Set `ADMIN_ACCESS_KEY` in Supabase's server-side secret manager. Do not put that key, a service-role key, or database credentials in client code or Vercel `VITE_` variables.
 
 Vercel only needs the public project URL and publishable client key:
 
 - `VITE_SUPABASE_URL`
 - `VITE_SUPABASE_PUBLISHABLE_KEY`
 
-Customer accounts continue to use Supabase email/password sign-in. The public customer UI has no admin login option or link; administrators must open `/admin` directly and enter only the server-verified key. No customer account or email/password is required. The key remains in memory only for the current admin session, and each admin data request/action is checked by the Edge Function. The customer wallet remains on `siam-dollar.vercel.app`; `/admin` is served from a dedicated generated static entry, with the SPA rewrite retained as a fallback.
+Customer accounts continue to use Supabase email/password sign-in. The public customer UI has no admin login option or link; administrators must open `/admin` directly and enter only the server-verified key. No customer account or email/password is required. The key is sent only during sign-in; the function returns a signed 15-minute token held in memory for subsequent admin reads and actions. The customer wallet remains on `siam-dollar.vercel.app`; `/admin` is served from a dedicated generated static entry, with the SPA rewrite retained as a fallback.
 
 ## Financial and integration boundaries
 
@@ -36,7 +36,7 @@ Customer accounts continue to use Supabase email/password sign-in. The public cu
 
 - Customer operations use Supabase Auth sessions and row-level security.
 - The admin key is compared server-side in constant time by `verify-admin`; failed attempts are rate-limited, and the key is never bundled or persisted in browser storage.
-- Admin reads and allowlisted admin actions run through the Edge Function's server-only service-role client; the key is required on every request.
+- Admin reads and allowlisted actions run through the Edge Function's server-only service-role client; the signed 15-minute Admin token is required on each request after key-only sign-in.
 - `SECURITY DEFINER` RPCs retain a locked `search_path`, input validation, idempotency keys, transaction-level wallet updates and audit events.
 - Read-only wallet balances for authenticated users; financial changes are ledger-backed.
 - No service-role secret in the frontend bundle.

@@ -4,7 +4,7 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   // Keep in sync with the headers used by the current Supabase JS SDK so
   // browser preflights continue to work after SDK tracing/retry changes.
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-retry-count, traceparent, tracestate, baggage, x-region',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-retry-count, traceparent, tracestate, baggage, x-region, x-admin-client-ip, x-admin-client-timestamp, x-admin-client-signature',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   'Access-Control-Max-Age': '86400',
   'Content-Type': 'application/json',
@@ -139,9 +139,28 @@ async function isValidAdminToken(token: string, secret: string) {
   }
 }
 
-function trustedClientIp(request: Request) {
-  // Supabase's Cloudflare edge overwrites this header. Ignore X-Forwarded-For and
-  // X-Real-IP because callers can supply spoofed values for those headers.
+async function trustedClientIp(request: Request) {
+  const proxyIp = request.headers.get('x-admin-client-ip')?.trim();
+  const proxyTimestamp = request.headers.get('x-admin-client-timestamp')?.trim();
+  const proxySignature = request.headers.get('x-admin-client-signature')?.trim();
+  const hasProxyHeaders = Boolean(proxyIp || proxyTimestamp || proxySignature);
+
+  if (hasProxyHeaders) {
+    const proxySecret = Deno.env.get('ADMIN_PROXY_HMAC_SECRET');
+    const timestamp = Number(proxyTimestamp);
+    const now = Math.floor(Date.now() / 1000);
+    if (!proxySecret || !proxyIp || proxyIp.length > 64 || !/^[0-9a-fA-F:.]+$/.test(proxyIp)
+      || !proxyTimestamp || !/^\d{10}$/.test(proxyTimestamp) || !Number.isSafeInteger(timestamp)
+      || Math.abs(now - timestamp) > 60 || !proxySignature || !/^[0-9a-f]{64}$/.test(proxySignature)) {
+      return null;
+    }
+
+    const expectedSignature = await hmacHex(proxySecret, `${proxyTimestamp}.${proxyIp}`);
+    return await constantTimeEqual(proxySignature, expectedSignature) ? proxyIp : null;
+  }
+
+  // Direct browser requests use the address supplied by Supabase's Cloudflare
+  // edge. Do not trust caller-controlled X-Forwarded-For or X-Real-IP values.
   const address = request.headers.get('cf-connecting-ip')?.trim();
   if (!address || address.length > 64 || !/^[0-9a-fA-F:.]+$/.test(address)) return null;
   return address;
@@ -180,7 +199,7 @@ Deno.serve(async (request) => {
   });
 
   if (action === 'check') {
-    const clientIp = trustedClientIp(request);
+    const clientIp = await trustedClientIp(request);
     if (!clientIp) {
       console.error('trusted client IP header is missing or invalid for admin key verification');
       return json(503, { error: 'Administrator sign-in is temporarily unavailable. Please try again later.' });

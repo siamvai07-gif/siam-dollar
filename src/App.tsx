@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { errorMessage, isSupabaseConfigured, supabase } from './lib/supabase';
 import { isAdminPath } from './lib/admin-host';
-import { adminErrorPayload, adminErrorStatus } from './lib/admin-error';
+import { adminErrorPayload } from './lib/admin-error';
 import { escapeCsvCell } from './lib/csv';
 import { quoteDeposit } from './lib/finance';
 import type {
@@ -88,28 +88,49 @@ class AdminSessionExpiredError extends Error {}
 
 type AdminFunctionResponse = {
   ok: boolean;
+  error?: string;
   token?: string;
   expiresAt?: number;
+  retryAfterSeconds?: number;
   data?: unknown;
 };
 
 async function invokeAdminFunction(body: Record<string, unknown>): Promise<AdminFunctionResponse> {
-  const { data, error } = await supabase.functions.invoke<AdminFunctionResponse>('verify-admin', { body });
-  if (error) {
-    const context = (error as { context?: unknown }).context;
-    const payload = await adminErrorPayload(context);
-    const status = adminErrorStatus(context);
-    if (status === 429 && payload?.retryAfterSeconds) {
-      const minutes = Math.max(1, Math.ceil(payload.retryAfterSeconds / 60));
+  let response: Response;
+  try {
+    // Keep the admin request same-origin. Vercel proxies this endpoint to the
+    // Supabase Edge Function, avoiding browser CORS/preflight failures.
+    response = await fetch('/api/verify-admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new Error('Could not reach the administrator service. Check your connection and try again.');
+  }
+
+  let data: AdminFunctionResponse | null = null;
+  try {
+    data = await response.json() as AdminFunctionResponse;
+  } catch {
+    // Handle a proxy/platform error response that is not JSON without leaking
+    // request contents such as the administrator key.
+  }
+
+  if (!response.ok) {
+    if (response.status === 429 && Number(data?.retryAfterSeconds) > 0) {
+      const minutes = Math.max(1, Math.ceil(Number(data?.retryAfterSeconds) / 60));
       throw new Error(`Too many invalid attempts. Try again in about ${minutes} minute${minutes === 1 ? '' : 's'}.`);
     }
-    if (status === 401 && body.action !== 'check') {
-      throw new AdminSessionExpiredError(payload?.error || 'Admin session expired. Sign in again.');
+    if (response.status === 401 && body.action !== 'check') {
+      throw new AdminSessionExpiredError(data?.error || 'Admin session expired. Sign in again.');
     }
-    if (payload?.error) throw new Error(payload.error);
-    throw error;
+    if (data?.error) throw new Error(data.error);
+    throw new Error(`The administrator service returned HTTP ${response.status}. Please try again.`);
   }
-  if (!data?.ok) throw new Error('Administrator access could not be confirmed. Please try again.');
+
+  if (!data?.ok) throw new Error(data?.error || 'Administrator access could not be confirmed. Please try again.');
   return data;
 }
 
